@@ -198,12 +198,34 @@ mod link_tests {
     }
 }
 
+actions!(streamtube, [Reload]);
+
+/// Reloads the page: Cmd+R on macOS (Ctrl+R elsewhere goes through `on_key`, as does F5).
+pub fn bind_keys(cx: &mut App) {
+    if cfg!(target_os = "macos") {
+        cx.bind_keys([KeyBinding::new("cmd-r", Reload, Some("StreamTube"))]);
+    }
+}
+
+/// Whether the window is fullscreen, either layout. On macOS the green traffic light
+/// can also enter fullscreen without the player.
+pub fn is_fullscreen(window: &Window, cx: &App) -> bool {
+    cx.global::<UiState>().fullscreen || (cfg!(target_os = "macos") && window.is_fullscreen())
+}
+
 pub fn navigate(route: Route, window: &mut Window, cx: &mut App) {
     // Ctrl+click (Cmd+click) on any card or link opens it in a new tab, like a browser
     if window.modifiers().secondary(cx) {
         open_in_new_tab(route, false, window, cx);
         return;
     }
+    if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
+        app.update(cx, |a, cx| a.go(route, window, cx));
+    }
+}
+
+/// Opens a page in the current tab, whatever modifier keys are held (menu actions).
+pub(crate) fn navigate_in_current_tab(route: Route, window: &mut Window, cx: &mut App) {
     if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
         app.update(cx, |a, cx| a.go(route, window, cx));
     }
@@ -2659,12 +2681,14 @@ impl AppView {
         let dialog_focused = self.dialog_input.read(cx).focus_handle(cx).is_focused(window);
         let k = shortcut_key(&ev.keystroke.key);
         let m = &ev.keystroke.modifiers;
+        // Cmd plays the part of Ctrl on macOS
+        let ctrl = m.control || (cfg!(target_os = "macos") && m.platform);
         if k == "f5" || (m.control && k == "r" && !search_focused && !dialog_focused) {
             self.refresh(window, cx);
             return;
         }
         // tabs: Ctrl+T new, Ctrl+W close, Ctrl+Tab / Ctrl+Shift+Tab next / previous, Ctrl+1..9 pick
-        if m.control && !m.alt {
+        if ctrl && !m.alt {
             match k {
                 "t" if !m.shift => {
                     self.new_tab(Route::Home, true, window, cx);
@@ -2754,13 +2778,13 @@ impl AppView {
             self.forward(window, cx);
             return;
         }
-        if m.control && (k == "l" || k == "k") || k == "/" {
+        if ctrl && (k == "l" || k == "k") || k == "/" {
             let fh = self.search.read(cx).focus_handle(cx);
             window.focus(&fh, cx);
             return;
         }
         // Ctrl+Left / Ctrl+Right: previous / next chapter (not while typing)
-        if m.control && !m.shift && (k == "left" || k == "right") && window.focused(cx).map(|f| f == self.focus).unwrap_or(true) {
+        if ctrl && !m.shift && (k == "left" || k == "right") && window.focused(cx).map(|f| f == self.focus).unwrap_or(true) {
             let p = player(cx);
             if p.read(cx).video.is_some() {
                 p.update(cx, |pl: &mut Player, cx| {
@@ -4248,6 +4272,12 @@ impl Render for AppView {
             .id("app-root")
             .track_focus(&self.focus)
             .key_context("StreamTube")
+            .on_action(cx.listener(|this, _: &Reload, window, cx| {
+                // the dialog's own text field keeps the shortcut
+                if !this.dialog_input.read(cx).focus_handle(cx).is_focused(window) {
+                    this.refresh(window, cx);
+                }
+            }))
             .size_full()
             .relative()
             .flex()

@@ -221,19 +221,30 @@ sudo dnf install mpv-libs     # Fedora
 sudo pacman -S mpv            # Arch
 ```
 
-**macOS (Apple Silicon), unofficial.** Releases may include a
-`StreamTube-<version>-macos-arm64-UNOFFICIAL.zip`. It is built from the
+**macOS (Apple Silicon), community port.** Build it on a Mac with Xcode Command Line
+Tools, Rust and `brew install mpv`:
+
+```bash
+bash packaging/macos/build-app.sh   # prints the path of the Stream Tube.app it builds
+```
+
+The app bundle is ad hoc signed, not notarised, so macOS warns before opening it
+(right-click → Open). The port is based on the
 [`community/macos-apple-silicon`](https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop/tree/community/macos-apple-silicon)
-branch, contributed by [William Wessex](https://github.com/wwessex). I don't have a
-Mac, so keeping that branch up to date and packaging it is done with the help of AI.
-It is **not tested on a real Mac by the maintainer** and isn't supported: use it at
-your own risk.
-It needs `brew install mpv`, and since it isn't notarised, macOS will warn before
-opening it.
+branch by [William Wessex](https://github.com/wwessex), without its Safari
+watch-history extension. It is not maintained by the project owner: use it at your
+own risk.
 
 Downloads above 360p need yt-dlp and FFmpeg. The app offers to fetch both the first
 time you need them, on Windows and Linux, or get them any time from *Settings → Downloads*.
 You can also install them with your package manager instead.
+
+**macOS (Apple Silicon preview).** Install mpv with `brew install mpv`, then
+extract `StreamTube-<version>-macos-arm64.zip` if it is available for the release.
+The bundle uses Homebrew's libmpv at runtime. GitHub builds are ad hoc signed.
+Standard Gatekeeper acceptance of a downloaded app requires
+[Developer ID signing and notarisation](https://developer.apple.com/developer-id/).
+The [local build instructions](#macos-local-build) also produce a runnable bundle.
 
 ### Verifying a download
 
@@ -307,10 +318,33 @@ ISCC.exe /DAppVersion=1.0.5 installer\streamtube.iss
 It lands in `dist\`. On Linux, install the packages listed in
 [`.github/workflows/linux.yml`](.github/workflows/linux.yml) and run `cargo build --release`.
 
+### macOS local build
+
+Install the Xcode Command Line Tools and the Homebrew `mpv` formula. The formula
+also supplies FFmpeg and yt-dlp. Use Rust 1.100.0 or a compatible stable toolchain.
+
+```sh
+brew install mpv
+rustup toolchain install 1.100.0 --profile minimal
+RUSTUP_TOOLCHAIN=1.100.0 bash packaging/macos/build-app.sh
+```
+
+Run these commands from the repository root in a native Apple Silicon shell.
+The script prints the path to the ad hoc-signed `Stream Tube.app` under
+`dist/macos.noindex/`. The app uses Homebrew's libmpv on the Mac where it runs.
+Rebuild from source to update a local build.
+For a checkout in a synchronised folder, you can pass a local output directory
+as the script's first argument, for example `"$HOME/Downloads/StreamTube-builds"`.
+
+The [macOS build workflow](.github/workflows/macos.yml) builds and tests the
+Apple Silicon bundle on GitHub. It uploads a ZIP as a workflow artifact. Tagged
+release builds collect that ZIP in the project's draft release.
+
 ## Where things are stored
 
 History and subscriptions go in `%APPDATA%\StreamTube\streamtube.db` on
-Windows and `~/.local/share/StreamTube/streamtube.db` on Linux. Settings (content
+Windows, `~/.local/share/StreamTube/streamtube.db` on Linux and
+`~/Library/Application Support/StreamTube/streamtube.db` on macOS. Settings (content
 filters, SponsorBlock choices and everything else) are kept in `settings.json` in the
 same folder, so they survive updates and signing out. If the database is ever
 damaged, it is rebuilt from what can still be read at the next start, and the

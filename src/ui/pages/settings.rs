@@ -1256,12 +1256,13 @@ impl SettingsPage {
                 "FFmpeg",
                 match self.ffmpeg_found {
                     Some(true) => "Installed. Joins the video and audio of downloads above 360p",
+                    Some(false) if cfg!(target_os = "macos") => "Needed to join video and audio above 360p. Install it with: brew install ffmpeg",
                     Some(false) => "Needed to join video and audio above 360p. Stream Tube can fetch it for you",
                     None => "",
                 },
                 if let Some(f) = crate::downloads::ffmpeg_fetch() {
                     fetch_progress("ffmpeg-prog", f, cx)
-                } else if self.ffmpeg_found == Some(false) {
+                } else if self.ffmpeg_found == Some(false) && !cfg!(target_os = "macos") {
                     pill("get-ffmpeg", Some("download"), &tf!("Get FFmpeg ({0})", crate::downloads::FFMPEG_SIZE), cx)
                         .on_click(|_, _, cx| crate::downloads::fetch_ffmpeg(cx))
                         .into_any_element()

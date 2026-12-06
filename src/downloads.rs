@@ -147,19 +147,27 @@ pub(crate) fn start_with_track(video: VideoItem, format: Option<String>, track: 
             return;
         }
         let v2 = video.clone();
+        let mut actions: Vec<(SharedString, Arc<dyn Fn(&mut Window, &mut App)>)> = Vec::new();
+        // the FFmpeg builds fetched here are for Windows and Linux; on a Mac it comes from Homebrew
+        if !cfg!(target_os = "macos") {
+            let (video, fmt) = (video.clone(), fmt.clone());
+            actions.push((
+                tf!("Get FFmpeg ({0})", FFMPEG_SIZE).into(),
+                Arc::new(move |_, cx: &mut App| {
+                    PENDING.lock().push((video.clone(), Some(fmt.clone())));
+                    fetch_ffmpeg(cx);
+                }),
+            ));
+        }
+        actions.push((translate("Download 360p").into(), Arc::new(move |_, cx: &mut App| start(v2.clone(), Some("single".into()), cx))));
         crate::ui::toast_with_actions(
             cx,
-            translate("Videos above 360p need FFmpeg to join video and audio"),
-            vec![
-                (
-                    tf!("Get FFmpeg ({0})", FFMPEG_SIZE).into(),
-                    Arc::new(move |_, cx: &mut App| {
-                        PENDING.lock().push((video.clone(), Some(fmt.clone())));
-                        fetch_ffmpeg(cx);
-                    }),
-                ),
-                (translate("Download 360p").into(), Arc::new(move |_, cx: &mut App| start(v2.clone(), Some("single".into()), cx))),
-            ],
+            translate(if cfg!(target_os = "macos") {
+                "Videos above 360p need FFmpeg: run `brew install ffmpeg`, then try again"
+            } else {
+                "Videos above 360p need FFmpeg to join video and audio"
+            }),
+            actions,
         );
         return;
     }
@@ -989,7 +997,7 @@ pub fn fetch_ffmpeg(cx: &mut App) {
 
 static YTDLP_FETCHING: AtomicBool = AtomicBool::new(false);
 
-const YTDLP_ASSET: (&str, &str, &str) = ("yt-dlp/yt-dlp", "latest", if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp_linux" });
+const YTDLP_ASSET: (&str, &str, &str) = ("yt-dlp/yt-dlp", "latest", if cfg!(windows) { "yt-dlp.exe" } else if cfg!(target_os = "macos") { "yt-dlp_macos" } else { "yt-dlp_linux" });
 
 /// Downloads yt-dlp into the data folder, then starts the downloads waiting for it.
 pub fn fetch_ytdlp(cx: &mut App) {

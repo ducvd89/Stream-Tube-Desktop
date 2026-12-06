@@ -1,0 +1,66 @@
+name: macOS build
+
+on:
+  push:
+    branches: [main, macos-port]
+    paths: ["src/**", "Cargo.toml", "Cargo.lock", "build.rs", "assets/**", "packaging/macos/**", ".github/workflows/macos.yml"]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      source_ref:
+        description: Git ref of the macOS port when it lives outside the release tag
+        type: string
+      expected_version:
+        description: Release version that must match Cargo.toml at the selected ref
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: "1.100.0"
+
+jobs:
+  macos:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_ref || github.sha }}
+
+      - name: Install Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check package version
+        id: package
+        env:
+          EXPECTED_VERSION: ${{ inputs.expected_version }}
+        shell: bash
+        run: |
+          version=$(cargo metadata --format-version 1 --no-deps --locked | plutil -extract packages.0.version raw -o - -)
+          if [[ -n "$EXPECTED_VERSION" && "$version" != "$EXPECTED_VERSION" ]]; then
+            printf '::error::macOS source version %s does not match release version %s\n' "$version" "$EXPECTED_VERSION"
+            exit 1
+          fi
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+
+      - name: Build and package
+        env:
+          VERSION: ${{ steps.package.outputs.version }}
+        shell: bash
+        run: |
+          bundle=$(bash packaging/macos/build-app.sh)
+          test "$(lipo -archs "$bundle/Contents/MacOS/streamtube")" = arm64
+          ditto -c -k --sequesterRsrc --keepParent "$bundle" "dist/StreamTube-$VERSION-macos-arm64.zip"
+
+      - name: Test
+        run: cargo test --release --locked
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-arm64
+          path: dist/*-macos-arm64.zip
+          if-no-files-found: error

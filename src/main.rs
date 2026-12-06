@@ -1,4 +1,4 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod api;
 mod assets;
 mod display;
@@ -11,12 +11,16 @@ mod incognito;
 mod lan_cast;
 mod links;
 mod locale;
+#[cfg(target_os = "macos")]
+mod macos;
 #[cfg(windows)]
 mod media_controls;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod media_session;
 #[cfg(target_os = "linux")]
 mod mpris;
+#[cfg(target_os = "macos")]
+mod now_playing;
 mod perf;
 mod player;
 mod recommend;
@@ -27,6 +31,43 @@ mod ui;
 mod updater;
 
 use gpui_kit::*;
+
+struct QuitRequested;
+impl Global for QuitRequested {}
+
+fn quit_platform(cx: &mut App) {
+    idle_inhibit::release(cx);
+    cx.quit();
+}
+
+/// Quits the app: saves where every tab's video stopped and waits briefly for the
+/// watch-history reports. The last main window closing and the macOS menu's Quit
+/// both end here.
+pub(crate) fn request_quit(cx: &mut App) {
+    if cx.try_global::<QuitRequested>().is_some() {
+        return;
+    }
+    cx.set_global(QuitRequested);
+    for player in player::controller::tab_players(cx) {
+        player.update(cx, |p, _| p.save_progress(true));
+    }
+    flush_watch_history(cx);
+    quit_platform(cx);
+}
+
+/// How much bigger the window reports itself than the size it was opened with (on macOS
+/// the title bar): subtracted when saving, or the window grew by that much every launch.
+static FRAME_EXTRA: std::sync::Mutex<(f32, f32)> = std::sync::Mutex::new((0.0, 0.0));
+
+fn measure_frame_extra(requested: &WindowBounds, window: &Window) {
+    if let (WindowBounds::Windowed(want), WindowBounds::Windowed(got)) = (requested, window.window_bounds()) {
+        let dw = f32::from(got.size.width - want.size.width);
+        let dh = f32::from(got.size.height - want.size.height);
+        if (0.0..=100.0).contains(&dw) && (0.0..=100.0).contains(&dh) {
+            *FRAME_EXTRA.lock().unwrap() = (dw, dh);
+        }
+    }
+}
 
 /// Window placement from the last session (bounds, display, maximized), or a
 /// centered default sized to the screen.
@@ -80,9 +121,10 @@ pub fn save_window_bounds(window: &Window, cx: &App) {
         return;
     }
     let display = window.display(cx).and_then(|d| d.uuid().ok()).map(|id| id.to_string());
+    let extra = *FRAME_EXTRA.lock().unwrap();
     let v = serde_json::json!({
         "x": f32::from(b.origin.x), "y": f32::from(b.origin.y),
-        "w": f32::from(b.size.width), "h": f32::from(b.size.height),
+        "w": f32::from(b.size.width) - extra.0, "h": f32::from(b.size.height) - extra.1,
         "maximized": maximized,
         "display": display,
     });
@@ -122,17 +164,41 @@ fn main() {
     if !display::relaunched() && links::forward_to_running(&arg) {
         return;
     }
+    #[cfg(target_os = "macos")]
+    if let Some(path) = macos::path_with_homebrew() {
+        // SAFETY: this still runs before any other thread starts.
+        unsafe { std::env::set_var("PATH", path) };
+    }
     store::init();
     api::web::sweep_cookie_files();
     perf::mark("store");
     display::choose();
     perf::mark("display");
-    let incoming = links::listen();
+    let (incoming_tx, incoming_rx) = futures::channel::mpsc::unbounded();
+    let incoming = links::listen(incoming_tx.clone()).ok().map(|()| incoming_rx);
     perf::mark("links");
-    gpui_kit::application()
+    let application = gpui_kit::application()
         .with_assets(assets::Assets)
-        .with_http_client(ui::UreqHttp::new())
-        .run(|cx: &mut App| {
+        .with_http_client(ui::UreqHttp::new());
+    #[cfg(target_os = "macos")]
+    {
+        // links opened through the streamtube: scheme, and a Dock click on a running app
+        let urls_tx = incoming_tx.clone();
+        application.on_open_urls(move |urls| {
+            for url in urls {
+                let _ = urls_tx.unbounded_send(url);
+            }
+        });
+        let reopen_tx = incoming_tx.clone();
+        application.on_reopen(move |_| {
+            let _ = reopen_tx.unbounded_send(String::new());
+        });
+    }
+    drop(incoming_tx);
+    let incoming = std::cell::RefCell::new(incoming);
+    application
+        .run(move |cx: &mut App| {
+            let incoming = incoming.take();
             perf::mark("gpui running");
             gpui_kit::init(cx);
             i18n::apply_component_locale();
@@ -153,7 +219,9 @@ fn main() {
                 titlebar: Some(TitlebarOptions {
                     title: Some("Stream Tube".into()),
                     appears_transparent: true,
-                    ..Default::default()
+                    // macOS: the system's buttons sit in the app's 56 px top bar, left of
+                    // the menu button (the buttons are 12 px tall)
+                    traffic_light_position: cfg!(target_os = "macos").then(|| point(px(16.), px(22.))),
                 }),
                 window_min_size: Some(size(px(720.), px(480.))),
                 // GPUI draws an inactive window at most ~30 times a second by default, so a
@@ -166,16 +234,24 @@ fn main() {
                 low_power_frame_interval: None,
                 ..Default::default()
             };
-            gpui_kit::open_window(opts, cx, |window, cx| {
+            let requested_bounds = window_bounds;
+            let (main_window, _) = gpui_kit::open_window(opts, cx, |window, cx| {
+                measure_frame_extra(&requested_bounds, window);
                 ui::apply_theme(Some(window), cx);
                 #[cfg(windows)]
                 media_controls::init(window, cx);
+                #[cfg(target_os = "macos")]
+                now_playing::init(cx);
                 #[cfg(target_os = "linux")]
                 mpris::init(cx);
                 let app = cx.new(|cx| ui::app::AppView::new(window, cx));
                 cx.new(|_| ui::app::Shell::new(app))
             })
             .expect("failed to open window");
+            #[cfg(target_os = "macos")]
+            macos::init_menu(main_window, cx);
+            #[cfg(not(target_os = "macos"))]
+            let _ = main_window;
             perf::mark("window open");
             ui::app_icon::apply(cx);
             links::register_scheme();
@@ -215,9 +291,7 @@ fn main() {
                     for player in player::controller::tab_players(cx) {
                         player.update(cx, |p, _| p.save_progress(true));
                     }
-                    flush_watch_history(cx);
-                    idle_inhibit::release(cx);
-                    cx.quit();
+                    request_quit(cx);
                 }
             })
             .detach();

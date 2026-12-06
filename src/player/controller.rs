@@ -24,6 +24,43 @@ impl FrameProgress {
     }
 }
 
+/// The picture on screen: BGRA bytes GPUI uploads as a texture (software path), or
+/// on macOS's GL path an IOSurface-backed pixel buffer GPUI's `surface()` samples
+/// directly, without the CPU touching pixels.
+#[derive(Clone)]
+pub enum VideoImage {
+    Image(Arc<RenderImage>),
+    #[cfg(target_os = "macos")]
+    Surface(super::mpv::gl_macos::SurfaceFrame),
+}
+
+impl VideoImage {
+    /// The frame's size in pixels, for laying it out by the aspect mode.
+    pub fn size(&self) -> (f32, f32) {
+        match self {
+            VideoImage::Image(f) => {
+                let d = f.size(0);
+                (i32::from(d.width) as f32, i32::from(d.height) as f32)
+            }
+            #[cfg(target_os = "macos")]
+            VideoImage::Surface(s) => {
+                let (w, h) = s.size();
+                (w as f32, h as f32)
+            }
+        }
+    }
+}
+
+/// mpv's `hwdec` value. The GL path keeps decoded frames on the GPU; the software
+/// path needs them copied back to memory.
+fn hwdec_option(hwdec: bool, gl: bool) -> &'static str {
+    match (hwdec, gl) {
+        (false, _) => "no",
+        (true, true) => "videotoolbox",
+        (true, false) => "auto-copy",
+    }
+}
+
 pub enum PlayerEvent {
     Ended,
     Loaded,
@@ -91,7 +128,7 @@ pub struct Player {
     /// counts feedback shown, so each one starts its animation afresh
     feedback_serial: u64,
     pub eof: bool,
-    pub frame: Option<Arc<RenderImage>>,
+    pub frame: Option<VideoImage>,
     old_frames: Vec<Arc<RenderImage>>,
     pub video_size: (f64, f64),
     pub segments: Vec<Segment>,
@@ -414,9 +451,7 @@ impl Player {
             mpv.set("vid", if visible && !self.audio_only { "auto" } else { "no" });
         }
         if !visible {
-            if let Some(frame) = self.frame.take() {
-                cx.drop_image(frame, None);
-            }
+            self.clear_frame(cx);
             for frame in self.old_frames.drain(..) {
                 cx.drop_image(frame, None);
             }
@@ -440,7 +475,10 @@ impl Player {
         let (tx, rx) = futures::channel::mpsc::unbounded::<MpvEvent>();
         let vol = format!("{}", s.volume.round());
         let ua = crate::api::http::BROWSER_UA;
-        let hw = if s.hwdec { "auto-copy" } else { "no" };
+        // macOS with hardware decoding: GPU decode -> GPU render -> GPUI surface, no
+        // pixel copies (STREAMTUBE_NO_GL=1 forces the software path, e.g. to compare)
+        let use_gl = cfg!(target_os = "macos") && s.hwdec && std::env::var_os("STREAMTUBE_NO_GL").is_none();
+        let hw = hwdec_option(s.hwdec, false);
         let opts: Vec<(&str, &str)> = vec![
             ("vo", "libmpv"),
             ("vid", if self.video_visible() { "auto" } else { "no" }),
@@ -488,6 +526,10 @@ impl Player {
             "af".into(),
             audio_filter(&s.eq_preset, s.normalize_volume, self.streams.as_ref().and_then(|i| i.loudness_db)),
         ));
+        // Intel Iris Plus hangs inside VideoToolbox's VP9 decoder on frame-threaded
+        // YouTube VP9 streams; keep VideoToolbox for H.264/HEVC and decode VP9/AV1 on CPU
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        opts_owned.push(("hwdec-codecs".into(), "h264,hevc".into()));
         // Embedded libmpv can have no default cache directory.
         let cache_dir = store::data_dir().join("playback-cache");
         let cache_dir = match std::fs::create_dir_all(&cache_dir) {
@@ -508,10 +550,38 @@ impl Player {
             opts_owned.push(("log-file".into(), f));
         }
         let refs: Vec<(&str, &str)> = opts_owned.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
-        let t_init = std::time::Instant::now();
-        let created = Mpv::new(&refs, move |ev| {
-            let _ = tx.unbounded_send(ev);
-        });
+        let t_init = Instant::now();
+        let sink = |tx: futures::channel::mpsc::UnboundedSender<MpvEvent>| {
+            move |ev| {
+                let _ = tx.unbounded_send(ev);
+            }
+        };
+        #[cfg(target_os = "macos")]
+        let gl_player = if use_gl {
+            // gpu-dumb-mode: one shader pass straight to the target; mpv's full GL
+            // pipeline costs about 1 ms more CPU a frame through Apple's GL driver
+            let mut gl_opts: Vec<(&str, &str)> = refs.iter().filter(|(k, _)| *k != "hwdec").copied().collect();
+            gl_opts.push(("hwdec", hwdec_option(true, true)));
+            gl_opts.push(("gpu-dumb-mode", "yes"));
+            match Mpv::new_gl(&gl_opts, sink(tx.clone())) {
+                Ok(m) => Some(m),
+                Err(e) => {
+                    eprintln!("[player] GPU video path unavailable ({e}), using the software path");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "macos"))]
+        let gl_player: Option<Arc<Mpv>> = {
+            let _ = use_gl;
+            None
+        };
+        let created = match gl_player {
+            Some(m) => Ok(m),
+            None => Mpv::new(&refs, sink(tx)),
+        };
         if crate::perf::on() {
             eprintln!("[mpv] engine created in {:?}", t_init.elapsed());
         }
@@ -558,6 +628,24 @@ impl Player {
         }
     }
 
+    /// Drops the picture on screen (and its texture on the software path).
+    fn clear_frame(&mut self, cx: &mut Context<Self>) {
+        if let Some(VideoImage::Image(old)) = self.frame.take() {
+            cx.drop_image(old, None);
+        }
+    }
+
+    fn set_ambient(&mut self, c: Rgba, cx: &mut Context<Self>) {
+        // Each change re-renders the whole watch page around the glow: follow
+        // the picture's colours about once a second, and only clear changes
+        let changed = self.ambient.map(|o| (o.r - c.r).abs() + (o.g - c.g).abs() + (o.b - c.b).abs() > 0.08).unwrap_or(true);
+        if changed {
+            self.ambient_at = std::time::Instant::now();
+            self.ambient = Some(c);
+            cx.emit(PlayerEvent::Ambient);
+        }
+    }
+
     /// Moves captions up (over the controls) or back down; a no-op when unchanged.
     pub fn set_caption_margin(&self, margin: u32) {
         if self.caption_margin.replace(margin) != margin {
@@ -589,7 +677,7 @@ impl Player {
                 let t0 = std::time::Instant::now();
                 crate::perf::add(&crate::perf::UI_FRAMES, 1);
                 let _g = scopeguard(move || crate::perf::add(&crate::perf::UI_HANDLE_US, t0.elapsed().as_micros() as u64));
-                if let Some(m) = &self.mpv {
+                if let Some(m) = self.mpv.clone() {
                     if let Some(f) = m.take_frame() {
                         // A seek or reload can redraw an empty surface before
                         // the first decoded picture at the new position arrives.
@@ -598,26 +686,39 @@ impl Player {
                         }
                         self.hold_picture = None;
                         self.ambient_tick += 1;
-                        // Each change re-renders the whole watch page around the glow: follow
-                        // the picture's colours about once a second, and only clear changes
                         let ambient_due = self.ambient.is_none() || self.ambient_at.elapsed() >= std::time::Duration::from_millis(900);
-                        if ambient_due && self.ambient_tick % 12 == 1 && store::settings_snapshot().ambient_mode {
-                            if let Some(c) = average_color(&f.data, f.width, f.height) {
-                                let changed = self.ambient.map(|o| (o.r - c.r).abs() + (o.g - c.g).abs() + (o.b - c.b).abs() > 0.08).unwrap_or(true);
-                                if changed {
-                                    self.ambient_at = std::time::Instant::now();
-                                    self.ambient = Some(c);
-                                    cx.emit(PlayerEvent::Ambient);
+                        let ambient = ambient_due && self.ambient_tick % 12 == 1 && store::settings_snapshot().ambient_mode;
+                        // a few looks a second are enough to follow the bars
+                        let find_bars = self.ambient_tick % 10 == 0 && store::settings_snapshot().aspect_mode == "auto";
+                        #[cfg(target_os = "macos")]
+                        if let Some(s) = f.surface {
+                            // GL path: GPUI draws the pixel buffer itself; the ambient colour
+                            // and the black bars are read straight from the IOSurface
+                            if ambient {
+                                if let Some(c) = s.sample_grid(16, 12).and_then(|px| average_rgb(&px)) {
+                                    self.set_ambient(c, cx);
                                 }
                             }
+                            if find_bars {
+                                self.auto_crop.feed(s.detect_bars());
+                            }
+                            if let Some(VideoImage::Image(old)) = self.frame.replace(VideoImage::Surface(s)) {
+                                cx.drop_image(old, None);
+                            }
+                            cx.notify();
+                            return;
                         }
-                        // a few looks a second are enough to follow the bars
-                        if self.ambient_tick % 10 == 0 && store::settings_snapshot().aspect_mode == "auto" {
+                        if ambient {
+                            if let Some(c) = average_color(&f.data, f.width, f.height) {
+                                self.set_ambient(c, cx);
+                            }
+                        }
+                        if find_bars {
                             self.auto_crop.feed(super::aspect::detect_bars(&f.data, f.width, f.height));
                         }
                         if let Some(buf) = image::RgbaImage::from_raw(f.width, f.height, f.data) {
                             let img = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(buf)]));
-                            if let Some(old) = self.frame.replace(img) {
+                            if let Some(VideoImage::Image(old)) = self.frame.replace(VideoImage::Image(img)) {
                                 self.old_frames.push(old);
                             }
                             // drop textures of frames that are no longer displayed
@@ -1149,6 +1250,11 @@ impl Player {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_test_history_report(&mut self, report: crate::api::web::PlaybackReport) {
+        self.history_report = Some(report);
+    }
+
     /// Starts playing a video. Fetches streams, SponsorBlock segments and resumes progress.
     fn set_playback_ready(&mut self, ready: bool, cx: &mut Context<Self>) {
         if self.playback_ready != ready {
@@ -1161,6 +1267,10 @@ impl Player {
     }
 
     pub fn play(&mut self, video: VideoItem, start: Option<f64>, cx: &mut Context<Self>) {
+        // a video picked while the app is quitting would start a report no one waits for
+        if cx.try_global::<crate::QuitRequested>().is_some() {
+            return;
+        }
         self.remember_played(&video);
         self.autoplay_next = None;
         self.playback_timing = std::env::var_os("STREAMTUBE_PLAYBACK_TIMING").map(|_| ("open", Instant::now()));
@@ -1204,9 +1314,7 @@ impl Player {
         self.auto_crop = Default::default();
         self.channel_id = video.channel_id.clone();
         self.audio_track = None;
-        if let Some(old) = self.frame.take() {
-            cx.drop_image(old, None);
-        }
+        self.clear_frame(cx);
         let _ = mpv.command(&["stop"]);
         // mpv can still redraw the stopped video's last picture (when the player moves to
         // another page's slot, say): hold it back until the new video's first picture
@@ -1587,7 +1695,7 @@ impl Player {
         let s = store::settings_snapshot();
         self.loop_video = s.loop_video;
         if let Some(m) = &self.mpv {
-            m.set("hwdec", if s.hwdec { "auto-copy" } else { "no" });
+            m.set("hwdec", hwdec_option(s.hwdec, m.gl_renderer().is_some()));
             m.set(
                 "af",
                 &audio_filter(&s.eq_preset, s.normalize_volume, self.streams.as_ref().and_then(|i| i.loudness_db)),
@@ -1706,9 +1814,7 @@ impl Player {
     pub fn set_audio_only(&mut self, on: bool, cx: &mut Context<Self>) {
         self.audio_only = on;
         store::update_settings(|s| s.audio_only = on);
-        if let Some(old) = self.frame.take() {
-            cx.drop_image(old, None);
-        }
+        self.clear_frame(cx);
         let t = self.time;
         self.load_current(Some(t), true, cx);
     }
@@ -1774,6 +1880,7 @@ impl Player {
             }
             let hw = st("hwdec-current").filter(|s| s != "no").unwrap_or_else(|| translate("off (software)").into());
             out.push(("Hardware decoding", hw));
+            out.push(("Rendering", translate(if m.gl_renderer().is_some() { "GPU, zero-copy (OpenGL → IOSurface)" } else { "CPU (software)" }).into()));
             let color = [st("video-params/colormatrix"), st("video-params/primaries"), st("video-params/gamma")].into_iter().flatten().collect::<Vec<_>>();
             if !color.is_empty() {
                 out.push(("Color", color.join(" / ")));
@@ -2206,9 +2313,7 @@ impl Player {
         self.autoplay_next = None;
         self.played_before.clear();
         self.reset_queue();
-        if let Some(old) = self.frame.take() {
-            cx.drop_image(old, None);
-        }
+        self.clear_frame(cx);
         self.sync_idle(cx);
         cx.notify();
     }
@@ -2258,20 +2363,31 @@ fn average_color(data: &[u8], w: u32, h: u32) -> Option<Rgba> {
     if w < 4 || h < 4 || data.len() < (w * h * 4) as usize {
         return None;
     }
-    let (mut r, mut g, mut b, mut n) = (0u64, 0u64, 0u64, 0u64);
+    let mut px = Vec::with_capacity(16 * 12);
     for gy in 0..12 {
         for gx in 0..16 {
             let x = (w - 1) * gx / 15;
             let y = (h - 1) * gy / 11;
             let i = ((y * w + x) * 4) as usize;
-            b += data[i] as u64;
-            g += data[i + 1] as u64;
-            r += data[i + 2] as u64;
-            n += 1;
+            px.push([data[i + 2], data[i + 1], data[i]]);
         }
     }
-    let f = |v: u64| ((v as f32 / n as f32) / 255.0 * 1.25).min(1.0);
-    Some(Rgba { r: f(r), g: f(g), b: f(b), a: 1.0 })
+    average_rgb(&px)
+}
+
+/// Average of RGB samples, slightly brightened (see `average_color`).
+fn average_rgb(px: &[[u8; 3]]) -> Option<Rgba> {
+    if px.is_empty() {
+        return None;
+    }
+    let mut sum = [0u64; 3];
+    for p in px {
+        for c in 0..3 {
+            sum[c] += p[c] as u64;
+        }
+    }
+    let f = |v: u64| ((v as f32 / px.len() as f32) / 255.0 * 1.25).min(1.0);
+    Some(Rgba { r: f(sum[0]), g: f(sum[1]), b: f(sum[2]), a: 1.0 })
 }
 
 fn strip_orig_suffix(code: &str) -> &str {
@@ -2615,8 +2731,6 @@ pub fn pick_caption(info: &StreamInfo, pref: &str) -> Option<usize> {
     pick_for_lang(&info.captions, pref)
 }
 
-/// The font for a caption font choice. libass looks fonts up by name, and finds
-/// the nearest match when one isn't installed.
 /// Caption looks offered in Settings and in the player's Subtitles/CC options, as (value, label).
 pub const CAPTION_FONTS: &[(&str, &str)] = &[("sans", "Sans-serif"), ("serif", "Serif"), ("mono", "Monospace"), ("casual", "Casual")];
 pub const CAPTION_SIZES: &[(u32, &str)] = &[(30, "Small"), (40, "Medium"), (52, "Large"), (64, "Extra large")];
@@ -2633,6 +2747,8 @@ pub const CAPTION_COLORS: &[(u32, &str)] = &[
 pub const CAPTION_OPACITIES: &[(u32, &str)] = &[(25, "25%"), (50, "50%"), (75, "75%"), (100, "100%")];
 pub const CAPTION_EDGES: &[(&str, &str)] = &[("outline-shadow", "Outline and shadow"), ("outline", "Outline"), ("shadow", "Drop shadow"), ("none", "None")];
 
+/// The font for a caption font choice. libass looks fonts up by name, and finds
+/// the nearest match when one isn't installed.
 pub fn caption_font(key: &str) -> &'static str {
     if cfg!(windows) {
         match key {

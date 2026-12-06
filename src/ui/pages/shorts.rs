@@ -903,7 +903,11 @@ impl ShortsPage {
             let pl = player(cx);
             let playing = pl.read(cx);
             let frame = if !playing.audio_only && !playing.loading && playing.video.as_ref().is_some_and(|v| v.id == self.list[self.idx].id) {
-                playing.frame.clone()
+                // the GPU path (macOS) has no CPU copy to slide out; the thumbnail is used instead
+                match playing.frame.clone() {
+                    Some(crate::player::controller::VideoImage::Image(frame)) => Some(frame),
+                    _ => None,
+                }
             } else {
                 None
             };
