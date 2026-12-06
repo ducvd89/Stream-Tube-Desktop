@@ -41,34 +41,70 @@ pub fn configure_pip_window(window: &Window) {
     }
 }
 
-actions!(streamtube, [About, Settings, Quit]);
+actions!(streamtube, [About, Settings, Quit, HideApp, HideOthers, Minimize, Zoom, ToggleFullScreen]);
 
 pub fn init_menu(main_window: AnyWindowHandle, cx: &mut App) {
-    cx.on_action(move |_: &About, cx| {
-        open_settings(main_window, Route::Settings, cx)
-    });
+    use gpui_kit::component::input as ed;
+
+    cx.on_action(move |_: &About, cx| open_settings(main_window, Route::Settings, cx));
     cx.on_action(move |_: &Settings, cx| open_settings(main_window, Route::Settings, cx));
     cx.on_action(move |_: &Quit, cx| {
         let _ = main_window.update(cx, |_, window, cx| crate::save_window_bounds(window, cx));
         crate::request_quit(cx);
     });
+    cx.on_action(|_: &HideApp, cx| cx.hide());
+    cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
+    cx.on_action(move |_: &Minimize, cx| {
+        let _ = main_window.update(cx, |_, window, _| window.minimize_window());
+    });
+    cx.on_action(move |_: &Zoom, cx| {
+        let _ = main_window.update(cx, |_, window, _| window.zoom_window());
+    });
+    cx.on_action(move |_: &ToggleFullScreen, cx| {
+        let _ = main_window.update(cx, |_, window, cx| crate::ui::app::toggle_fullscreen(window, cx));
+    });
     cx.bind_keys([
         KeyBinding::new("cmd-,", Settings, None),
         KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("cmd-h", HideApp, None),
+        KeyBinding::new("alt-cmd-h", HideOthers, None),
+        KeyBinding::new("cmd-m", Minimize, None),
+        KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, None),
     ]);
     cx.set_menus([
         Menu::new("Stream Tube").items([
-            MenuItem::action("About", About),
+            MenuItem::action("About Stream Tube", About),
             MenuItem::separator(),
-            MenuItem::action("Settings", Settings),
+            MenuItem::action("Settings…", Settings),
+            MenuItem::separator(),
+            MenuItem::os_submenu("Services", SystemMenuType::Services),
+            MenuItem::separator(),
+            MenuItem::action("Hide Stream Tube", HideApp),
+            MenuItem::action("Hide Others", HideOthers),
             MenuItem::separator(),
             MenuItem::action("Quit Stream Tube", Quit),
         ]),
-        Menu::new("View").items([MenuItem::action("Reload Page", crate::ui::app::Reload)]),
+        Menu::new("Edit").items([
+            MenuItem::os_action("Undo", ed::Undo, OsAction::Undo),
+            MenuItem::os_action("Redo", ed::Redo, OsAction::Redo),
+            MenuItem::separator(),
+            MenuItem::os_action("Cut", ed::Cut, OsAction::Cut),
+            MenuItem::os_action("Copy", ed::Copy, OsAction::Copy),
+            MenuItem::os_action("Paste", ed::Paste, OsAction::Paste),
+            MenuItem::os_action("Select All", ed::SelectAll, OsAction::SelectAll),
+        ]),
+        Menu::new("View").items([
+            MenuItem::action("Reload Page", crate::ui::app::Reload),
+            MenuItem::separator(),
+            MenuItem::action("Enter Full Screen", ToggleFullScreen),
+        ]),
         // AppKit fills the windows menu itself (Fill, Center, Move & Resize…). The tiling
         // shortcuts and window managers such as Swish tile through those items, with the
         // system's animation; without them the window only jumps to its new frame
-        Menu::new("Window").items([]),
+        Menu::new("Window").items([
+            MenuItem::action("Minimize", Minimize),
+            MenuItem::action("Zoom", Zoom),
+        ]),
     ]);
 }
 

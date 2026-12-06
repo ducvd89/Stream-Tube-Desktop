@@ -2976,7 +2976,8 @@ impl AppView {
             .flex_none()
             .items_center()
             .h(px(56.))
-            .pl_4()
+            // macOS: the system's traffic lights sit at the left edge of the bar (hidden in fullscreen)
+            .pl(if cfg!(target_os = "macos") && !window.is_fullscreen() { px(84.) } else { px(16.) })
             .bg(p.bg)
             .child(
                 div()
@@ -3135,10 +3136,11 @@ impl AppView {
                     .child(self.render_dl_button(cx))
                     .child(icon_button("settings", "settings", cx).on_click(cx.listener(|this, _, window, cx| this.go(Route::Settings, window, cx))))
                     .child(self.account_button(!wide, cx))
-                    .child(drag_gap("drag-c").w_3())
-                    .child(window_controls(maximized, cx)),
+                    // macOS has its own window buttons, on the left
+                    .when(!cfg!(target_os = "macos"), |d| d.child(drag_gap("drag-c").w_3()).child(window_controls(maximized, cx)))
+                    .when(cfg!(target_os = "macos"), |d| d.child(drag_gap("drag-c").w_3())),
             );
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let bar = super::topbar_drag::wrap(bar, self.search.clone(), window, cx);
         bar
     }
@@ -4423,7 +4425,7 @@ impl Render for AppView {
 
 /// Maximizes, or restores a maximized window.
 pub fn toggle_maximize(window: &mut Window) {
-    if cfg!(target_os = "linux") || !window.is_maximized() {
+    if cfg!(any(target_os = "linux", target_os = "macos")) || !window.is_maximized() {
         window.zoom_window();
         return;
     }
@@ -4498,7 +4500,7 @@ fn drag_gap(id: &'static str) -> Stateful<Div> {
         .h(px(56.))
         .window_control_area(WindowControlArea::Drag)
         .child(control_rect(WindowControlArea::Drag));
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let gap = gap.on_mouse_down(MouseButton::Left, |event, window, cx| {
         if event.click_count == 2 {
             toggle_maximize(window);
