@@ -820,7 +820,7 @@ fn extract_xtag_lang(xtags: &str) -> Option<String> {
         .and_then(clean_lang)
 }
 
-fn extract_innertube_original_lang(r: &Value) -> Option<String> {
+pub(super) fn extract_innertube_original_lang(r: &Value) -> Option<String> {
     if let Some(sd) = r.get("streamingData") {
         let formats = sd
             .get("adaptiveFormats")

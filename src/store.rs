@@ -28,6 +28,8 @@ pub struct Settings {
     pub region: String,
     pub language: String,
     pub original_video_titles: bool,
+    /// Videos whose original language is listed here keep the creator's title (no auto-translation).
+    pub original_title_languages: Vec<String>,
     // Backend
     pub stream_backend: String,
     /// Linux: "auto", "x11" or "wayland" (see display.rs)
@@ -193,6 +195,7 @@ impl Default for Settings {
             region: "US".into(),
             language: "en".into(),
             original_video_titles: false,
+            original_title_languages: Vec::new(),
             stream_backend: "auto".into(),
             display_server: "auto".into(),
             ytdlp_path: String::new(),

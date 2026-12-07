@@ -59,6 +59,16 @@ pub struct SettingsPage {
 
 type Setter = fn(&mut Settings, String);
 
+fn toggle_title_language(s: &mut Settings, code: String) {
+    let list = &mut s.original_title_languages;
+    match list.iter().position(|c| c.eq_ignore_ascii_case(&code)) {
+        Some(i) => {
+            list.remove(i);
+        }
+        None => list.push(code),
+    }
+}
+
 impl SettingsPage {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let s = store::settings_snapshot();
@@ -511,7 +521,10 @@ impl SettingsPage {
                         .on_click(cx.listener(move |this, _, window, cx| {
                             let v = v.clone();
                             store::update_settings(|s| set(s, v));
-                            this.open_dd = None;
+                            // the multi-pick list stays open so several languages can be ticked
+                            if id != "dd-title-langs" {
+                                this.open_dd = None;
+                            }
                             after_change(id, window, cx);
                             cx.notify();
                         })),
@@ -533,6 +546,21 @@ impl SettingsPage {
             );
         }
         el.into_any_element()
+    }
+
+    /// Multi-pick dropdown: choosing a language toggles it in `original_title_languages`.
+    fn title_languages(&self, cx: &mut Context<Self>) -> AnyElement {
+        let chosen = store::settings_snapshot().original_title_languages.clone();
+        let label = if chosen.is_empty() {
+            t("None").to_string()
+        } else {
+            chosen.iter().map(|c| t(crate::locale::name(crate::locale::LANGUAGES, c)).to_string()).collect::<Vec<_>>().join(", ")
+        };
+        let items = crate::locale::LANGUAGES
+            .iter()
+            .map(|(code, name)| (t(name).to_string(), code.to_string(), chosen.iter().any(|c| c.eq_ignore_ascii_case(code)), code.to_string()))
+            .collect();
+        self.select("dd-title-langs", label, 280., items, toggle_title_language, cx)
     }
 
     /// A dropdown listing `list` (code, name); picks are written with `set`.
@@ -748,6 +776,12 @@ impl SettingsPage {
                 "Original video titles",
                 "Use the creator's title when you open a video",
                 switch("original-video-titles", s.original_video_titles, |s, v| s.original_video_titles = v, cx),
+                cx,
+            ))
+            .child(row(
+                "Don't translate titles in",
+                "Keep the creator's title for videos in these languages. Pick a language to add or remove it.",
+                self.title_languages(cx),
                 cx,
             ))
     }

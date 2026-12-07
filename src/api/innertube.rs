@@ -1378,9 +1378,12 @@ pub fn watch_next(video_id: &str, playlist_id: Option<&str>) -> Result<WatchInfo
             }).collect(),
         });
     }
-    if crate::store::settings_snapshot().original_video_titles {
-        if let Ok(title) = original_video_title(video_id) {
-            w.title = title;
+    let st = crate::store::settings_snapshot();
+    if st.original_video_titles || !st.original_title_languages.is_empty() {
+        if let Ok((title, lang)) = original_video_title(video_id) {
+            if st.original_video_titles || language_listed(&st.original_title_languages, lang.as_deref()) {
+                w.title = title;
+            }
         }
     }
     crate::api::json::one_line(&mut w.title);
@@ -1388,7 +1391,14 @@ pub fn watch_next(video_id: &str, playlist_id: Option<&str>) -> Result<WatchInfo
     Ok(w)
 }
 
-fn original_video_title(video_id: &str) -> Result<String> {
+/// True when `lang` (e.g. "en-US") matches a listed language by its primary subtag.
+fn language_listed(list: &[String], lang: Option<&str>) -> bool {
+    let primary = |c: &str| c.split(['-', '_']).next().unwrap_or(c).to_ascii_lowercase();
+    lang.is_some_and(|l| list.iter().any(|x| primary(x) == primary(l)))
+}
+
+/// The creator's title and, when YouTube reports it, the video's original language.
+fn original_video_title(video_id: &str) -> Result<(String, Option<String>)> {
     let response = call_with_context(
         "player",
         json!({ "videoId": video_id }),
@@ -1396,8 +1406,23 @@ fn original_video_title(video_id: &str) -> Result<String> {
     )?;
     let details = response.get("videoDetails").ok_or_else(|| anyhow!("Missing video details"))?;
     anyhow::ensure!(details.get("videoId").and_then(Value::as_str) == Some(video_id), "Unexpected video ID");
-    details.get("title").and_then(Value::as_str).filter(|title| !title.trim().is_empty())
-        .map(str::to_owned).ok_or_else(|| anyhow!("Missing original video title"))
+    let title = details.get("title").and_then(Value::as_str).filter(|title| !title.trim().is_empty())
+        .map(str::to_owned).ok_or_else(|| anyhow!("Missing original video title"))?;
+    Ok((title, super::streams::extract_innertube_original_lang(&response)))
+}
+
+#[cfg(test)]
+mod language_list_tests {
+    use super::language_listed;
+
+    #[test]
+    fn matches_primary_subtag() {
+        let list = vec!["en".to_string(), "pt-PT".to_string()];
+        assert!(language_listed(&list, Some("en-GB")));
+        assert!(language_listed(&list, Some("pt")));
+        assert!(!language_listed(&list, Some("ja")));
+        assert!(!language_listed(&list, None));
+    }
 }
 
 #[cfg(test)]
