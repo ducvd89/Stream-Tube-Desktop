@@ -24,6 +24,8 @@ struct IdleState {
     guard: Option<InhibitorGuard>,
     #[cfg(target_os = "linux")]
     failed: bool,
+    #[cfg(target_os = "macos")]
+    assertion: Option<u32>,
 }
 
 /// App-global playback inhibition state.
@@ -109,8 +111,67 @@ fn raw_surface(window: &Window) -> Option<RawSurface> {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn apply(_: &mut IdleState) {}
+
+/// macOS: a power assertion keeps the display (and so the Mac) awake while a video plays.
+#[cfg(target_os = "macos")]
+fn apply(s: &mut IdleState) {
+    match (s.playing, s.assertion) {
+        (true, None) => s.assertion = macos::create(),
+        (false, Some(id)) => {
+            macos::release(id);
+            s.assertion = None;
+        }
+        _ => {}
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use std::ffi::{c_char, c_void};
+
+    type CFStringRef = *const c_void;
+
+    #[link(name = "IOKit", kind = "framework")]
+    unsafe extern "C" {
+        fn IOPMAssertionCreateWithName(kind: CFStringRef, level: u32, name: CFStringRef, id: *mut u32) -> i32;
+        fn IOPMAssertionRelease(id: u32) -> i32;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFStringCreateWithCString(alloc: *const c_void, s: *const c_char, encoding: u32) -> CFStringRef;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    const UTF8: u32 = 0x0800_0100;
+    const ASSERTION_ON: u32 = 255;
+
+    pub fn create() -> Option<u32> {
+        // SAFETY: plain C calls with NUL-terminated literals; the strings are released after use.
+        unsafe {
+            let kind = CFStringCreateWithCString(std::ptr::null(), c"PreventUserIdleDisplaySleep".as_ptr(), UTF8);
+            let name = CFStringCreateWithCString(std::ptr::null(), c"Stream Tube is playing a video".as_ptr(), UTF8);
+            let mut id = 0u32;
+            let status = IOPMAssertionCreateWithName(kind, ASSERTION_ON, name, &mut id);
+            CFRelease(kind);
+            CFRelease(name);
+            if status == 0 {
+                Some(id)
+            } else {
+                eprintln!("streamtube: could not keep the Mac awake (IOKit error {status})");
+                None
+            }
+        }
+    }
+
+    pub fn release(id: u32) {
+        // SAFETY: `id` came from a successful IOPMAssertionCreateWithName.
+        unsafe {
+            IOPMAssertionRelease(id);
+        }
+    }
+}
 
 #[cfg(target_os = "linux")]
 fn apply(s: &mut IdleState) {
